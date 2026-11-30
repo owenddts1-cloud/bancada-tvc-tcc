@@ -1,0 +1,18 @@
+T1 entrada nula -> centro 90                                   got=  90.0000 exp=  90.0000 OK
+T2 R=1: u_x=10 -> 100                                          got= 100.0000 exp= 100.0000 OK
+T3 saturacao: u_x=30 -> 90+19                                  got= 109.0000 exp= 109.0000 OK
+T4 saturacao negativa: u_z=-30 -> 90-19                        got=  71.0000 exp=  71.0000 OK
+T5 R=2, d=19: arcsin(2 sin19) [nao linear]                     got=  40.6273 exp=  40.6273 OK
+    (aproximacao linear daria 38.000; diferenca = 2.627 graus)
+T6 R=2, d=40: R sin d >1 -> servo satura em 90 (180)           got= 180.0000 exp= 180.0000 OK
+T7 acoplamento k_xz=0.1: u_x=5,u_z=10 -> 5+1                   got=   6.0000 exp=   6.0000 OK
+T8 polaridade invertida: u_x=10 -> 80                          got=  80.0000 exp=  80.0000 OK
+T9 trim -3: u_x=0 -> 87                                        got=  87.0000 exp=  87.0000 OK
+T10 slew 300 graus/s, dt=2ms: 1o passo = 0.6                   got=   0.6000 exp=   0.6000 OK
+T11 slew: apos 0,4 s chega a 19                                got=  19.0000 exp=  19.0000 OK
+T12 clamp final: centro 175 + 10 -> 180                        got= 180.0000 exp= 180.0000 OK
+T13 updateConfig em execucao: R 1->1.5                         got= 105.0981 exp= 105.0981 OK
+T14 entrada NaN -> tratada como 0 (centro 90)                  got=  90.0000 exp=  90.0000 OK
+T15 entrada infinita -> centro 90                              got=  90.0000 exp=  90.0000 OK
+
+15 OK, 0 falhas
