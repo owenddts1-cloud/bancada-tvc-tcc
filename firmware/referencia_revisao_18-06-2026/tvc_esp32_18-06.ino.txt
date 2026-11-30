@@ -1,0 +1,571 @@
+#include <ArduinoJson.h>
+#include <ESP32Servo.h>
+#include <MadgwickAHRS.h>
+#include <WiFi.h>
+#include <Wire.h>
+#include "libTVCAdapt.h"
+#include "web_index.h"
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DEFINIÇÕES DE HARDWARE E PINAGEM
+// ─────────────────────────────────────────────────────────────────────────────
+#define SDA_PIN 21
+#define SCL_PIN 22
+#define SERVO_X_PIN 25 // Atuador Pitch
+#define SERVO_Z_PIN 26 // Atuador Yaw
+#define ESC_PIN 15     // Simulação de Empuxo
+
+// Registros do Sensor LSM6DS3 via Barramento I2C
+#define LSM_ADDR 0x6B
+#define LSM_WHO_AM_I 0x0F
+#define LSM_CTRL1_XL 0x10
+#define LSM_CTRL2_G 0x11
+#define LSM_CTRL3_C 0x12
+#define LSM_OUT_TEMP_L 0x20
+#define LSM_OUTX_L_G 0x22
+#define LSM_OUTX_L_XL 0x28
+
+#define GYRO_SENS 17.5f       // Sensibilidade para ±500 dps (mdps/LSB)
+#define ACCEL_LSB_G 8192.0f   // Sensibilidade para ±4g (LSB/g)
+
+// Instanciação de Objetos Globais
+Servo servoX, servoZ, escMotor;
+Madgwick madgwickFilter;
+TVCActuatorAdapter adapter;
+TVCActuatorAdapter::Config adapterConfig;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONFIGURAÇÃO DE REDE WI-FI (ACCESS POINT) E SERVIDOR WEB
+// ─────────────────────────────────────────────────────────────────────────────
+const char *ap_ssid = "TVC_GCS_AP";
+const char *ap_password = "12345678";
+
+WiFiServer server(80);
+WiFiClient sseClient;
+TaskHandle_t WebServerTaskHandle = NULL;
+
+// Variáveis de sincronização cross-core para configuração cinemática
+volatile bool configChangedPending = false;
+volatile bool calibrateRequested = false;
+TVCActuatorAdapter::Config newAdapterConfig;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ESTADOS E VARIÁVEIS COMPUTAÇÃO DINÂMICA
+// ─────────────────────────────────────────────────────────────────────────────
+volatile bool isArmed = false;
+volatile bool useKalman = true;
+volatile bool tvc_test_active = false;
+volatile unsigned long tvc_test_start = 0;
+unsigned long lastTelemetryTime = 0;
+unsigned long previousTime = 0;
+
+float dt = 0.002f;
+float ax = 0, ay = 0, az = 0;
+float gx = 0, gy = 0, gz = 0;
+float pitch = 0, yaw = 0, roll = 0;
+float tempC = 25.0f;
+float actualServoX = 90.0f, actualServoZ = 90.0f;
+
+// Offsets Estáticos de Calibração
+float gyroXoffset = 0, gyroYoffset = 0, gyroZoffset = 0;
+float accelXoffset = 0, accelYoffset = 0, accelZoffset = 0;
+
+// Configuração de Parâmetros de Controle (Dual-Loop PID)
+volatile float Kp_X = 3.0f, Ki_X = 0.02f, Kd_X = 0.4f;
+volatile float Kp_Z = 3.0f, Ki_Z = 0.02f, Kd_Z = 0.4f;
+float errorX = 0, errorZ = 0, integralX = 0, integralZ = 0, prevErrorX = 0, prevErrorZ = 0;
+volatile float setpointX = 0.0f, setpointZ = 0.0f;
+float outputX = 0, outputZ = 0;
+float DEADZONE = 0.5f;
+volatile int motor_power = 0;
+
+// Estrutura Algorítmica do Filtro de Kalman 1D
+struct KalmanFilter {
+    float Q_angle = 0.001f, Q_bias = 0.003f, R_measure = 0.03f;
+    float angle = 0.0f, bias = 0.0f;
+    float P[2][2] = {{0,0}, {0,0}};
+    float update(float newAngle, float newRate, float dt_k) {
+        float rate = newRate - bias; angle += dt_k * rate;
+        P[0][0] += dt_k * (dt_k * P[1][1] - P[0][1] - P[1][0] + Q_angle);
+        P[0][1] -= dt_k * P[1][1]; P[1][0] -= dt_k * P[1][1]; P[1][1] += Q_bias * dt_k;
+        float S = P[0][0] + R_measure;
+        float K0 = P[0][0] / S, K1 = P[1][0] / S;
+        float y = newAngle - angle; angle += K0 * y; bias += K1 * y;
+        float P00 = P[0][0], P01 = P[0][1];
+        P[0][0] -= K0 * P00; P[0][1] -= K0 * P01; P[1][0] -= K1 * P00; P[1][1] -= K1 * P01;
+        return angle;
+    }
+};
+KalmanFilter kfPitch, kfRoll;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROTOCOLO DE COMUNICAÇÃO I2C DIRETOS (BAIXO NÍVEL)
+// ─────────────────────────────────────────────────────────────────────────────
+void lsmWrite(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(LSM_ADDR); Wire.write(reg); Wire.write(val); Wire.endTransmission();
+}
+uint8_t lsmRead(uint8_t reg) {
+    Wire.beginTransmission(LSM_ADDR); Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) return 0;
+    Wire.requestFrom((uint8_t)LSM_ADDR, (uint8_t)1);
+    return Wire.available() ? Wire.read() : 0;
+}
+void lsmReadBurst(uint8_t reg, uint8_t *buf, uint8_t len) {
+    Wire.beginTransmission(LSM_ADDR); Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) return;
+    Wire.requestFrom((uint8_t)LSM_ADDR, len);
+    for (uint8_t i = 0; i < len && Wire.available(); i++) buf[i] = Wire.read();
+}
+
+bool setupLSM6DS3() {
+    delay(10);
+    uint8_t id = lsmRead(LSM_WHO_AM_I);
+    Serial.printf("[LSM6DS3] WHO_AM_I = 0x%02X (esperado 0x69)\n", id);
+    if (id != 0x69) return false;
+    lsmWrite(LSM_CTRL3_C, 0x01); delay(20); // Reset por software
+    lsmWrite(LSM_CTRL1_XL, 0x68);           // Acelerômetro: 416 Hz, ±4g
+    lsmWrite(LSM_CTRL2_G, 0x64);            // Giroscópio: 416 Hz, ±500 dps
+    lsmWrite(LSM_CTRL3_C, 0x04);            // Auto-incremento ativo (IF_INC)
+    delay(100); return true;
+}
+
+void calibrateLSM6DS3() {
+    Serial.println("[LSM6DS3] Calibrando estatica em bancada...");
+    servoX.write(90); servoZ.write(90);
+    float sGx = 0, sGy = 0, sGz = 0, sAx = 0, sAy = 0, sAz = 0; uint8_t raw[6];
+    for (int i = 0; i < 500; i++) {
+        lsmReadBurst(LSM_OUTX_L_G, raw, 6);
+        sGx += (int16_t)((raw[1] << 8) | raw[0]); sGy += (int16_t)((raw[3] << 8) | raw[2]); sGz += (int16_t)((raw[5] << 8) | raw[4]);
+        lsmReadBurst(LSM_OUTX_L_XL, raw, 6);
+        sAx += (int16_t)((raw[1] << 8) | raw[0]); sAy += (int16_t)((raw[3] << 8) | raw[2]); sAz += (int16_t)((raw[5] << 8) | raw[4]);
+        delay(2);
+    }
+    gyroXoffset = sGx / 500.0f; gyroYoffset = sGy / 500.0f; gyroZoffset = sGz / 500.0f;
+    accelXoffset = sAx / 500.0f; accelYoffset = sAy / 500.0f; accelZoffset = (sAz / 500.0f) - ACCEL_LSB_G;
+}
+
+void readLSM6DS3() {
+    uint8_t raw[6];
+    lsmReadBurst(LSM_OUTX_L_G, raw, 6);
+    gx = ((int16_t)((raw[1] << 8) | raw[0]) - gyroXoffset) * GYRO_SENS / 1000.0f;
+    gy = ((int16_t)((raw[3] << 8) | raw[2]) - gyroYoffset) * GYRO_SENS / 1000.0f;
+    gz = ((int16_t)((raw[5] << 8) | raw[4]) - gyroZoffset) * GYRO_SENS / 1000.0f;
+    lsmReadBurst(LSM_OUTX_L_XL, raw, 6);
+    ax = ((int16_t)((raw[1] << 8) | raw[0]) - accelXoffset) / ACCEL_LSB_G;
+    ay = ((int16_t)((raw[3] << 8) | raw[2]) - accelYoffset) / ACCEL_LSB_G;
+    az = ((int16_t)((raw[5] << 8) | raw[4]) - accelZoffset) / ACCEL_LSB_G;
+    lsmReadBurst(LSM_OUT_TEMP_L, raw, 2);
+    tempC = ((int16_t)((raw[1] << 8) | raw[0]) / 256.0f) + 25.0f;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROCESSO DE EXECUÇÃO: MALHA FECHADA DE TEMPO REAL
+// ─────────────────────────────────────────────────────────────────────────────
+void computeAttitude() {
+    if (useKalman) {
+        float aPitch = atan2f(ay, az) * 180.0f / PI;
+        float aRoll = atan2f(-ax, az) * 180.0f / PI;
+        pitch = kfPitch.update(aPitch, gx, dt);
+        roll = kfRoll.update(aRoll, gy, dt);
+        yaw += gz * dt;
+    } else {
+        madgwickFilter.updateIMU(gx * PI / 180.0f, gy * PI / 180.0f, gz * PI / 180.0f, ax, ay, az);
+        roll = madgwickFilter.getRoll(); pitch = madgwickFilter.getPitch(); yaw = madgwickFilter.getYaw();
+    }
+}
+
+void computePID() {
+    // Malha Fechada Eixo X (Pitch)
+    errorX = setpointX - pitch; if (fabsf(errorX) < DEADZONE) errorX = 0;
+    integralX += errorX * dt;
+    if (errorX == 0 || (fabsf(outputX) >= adapterConfig.max_deflection && ((errorX > 0 && integralX > 0) || (errorX < 0 && integralX < 0)))) {
+        integralX *= 0.9f;
+    }
+    float dX = (errorX - prevErrorX) / dt;
+    outputX = Kp_X * errorX + Ki_X * integralX + Kd_X * dX;
+    if (isnan(outputX)) outputX = 0; prevErrorX = errorX;
+
+    // Malha Fechada Eixo Z (Yaw)
+    errorZ = setpointZ - yaw; if (fabsf(errorZ) < DEADZONE) errorZ = 0;
+    integralZ += errorZ * dt;
+    if (errorZ == 0 || (fabsf(outputZ) >= adapterConfig.max_deflection && ((errorZ > 0 && integralZ > 0) || (errorZ < 0 && integralZ < 0)))) {
+        integralZ *= 0.9f;
+    }
+    float dZ = (errorZ - prevErrorZ) / dt;
+    outputZ = Kp_Z * errorZ + Ki_Z * integralZ + Kd_Z * dZ;
+    if (isnan(outputZ)) outputZ = 0; prevErrorZ = errorZ;
+}
+
+void actuateServos() {
+    TVCActuatorAdapter::ControlSignal ctrl;
+    if (tvc_test_active) {
+        unsigned long el = millis() - tvc_test_start;
+        if (el < 3000) {
+            float ph = (el / 3000.0f) * 2.0f * PI;
+            ctrl.u_x = sinf(ph) * 10.0f; ctrl.u_z = cosf(ph) * 10.0f;
+        } else {
+            tvc_test_active = false; Serial.println("{\"msg\":\"TVC TEST concluido\"}");
+            ctrl.u_x = outputX; ctrl.u_z = outputZ;
+        }
+    } else {
+        ctrl.u_x = outputX; ctrl.u_z = outputZ;
+    }
+
+    TVCActuatorAdapter::ServoOutput out = adapter.update(ctrl, dt);
+    actualServoX = out.angle_x; actualServoZ = out.angle_z;
+    servoX.write((int)actualServoX); servoZ.write((int)actualServoZ);
+}
+
+void controlMotor() {
+    escMotor.writeMicroseconds(isArmed ? map(motor_power, 0, 100, 1000, 2000) : 1000);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FUNÇÃO AUXILIAR DE PROCESSAMENTO DE COMANDOS JSON
+// ─────────────────────────────────────────────────────────────────────────────
+void handleJsonCommand(StaticJsonDocument<512>& docIn) {
+    if (docIn.containsKey("cmd")) {
+        String cmd = docIn["cmd"].as<String>();
+        if (cmd == "calibrate") {
+            Serial.println("[TVC] Comando: CALIBRAR LSM6DS3");
+            calibrateRequested = true;
+        }
+        if (cmd == "arm") {
+            isArmed = true;
+            Serial.println("[TVC] Comando: ARMAR");
+        }
+        if (cmd == "disarm") {
+            isArmed = false;
+            motor_power = 0;
+            Serial.println("[TVC] Comando: DESARMAR");
+        }
+        if (cmd == "tvc_test") {
+            Serial.println("[TVC] Comando: TVC TEST");
+            tvc_test_active = true;
+            tvc_test_start = millis();
+        }
+        if (cmd == "use_kalman") {
+            Serial.println("[TVC] Filtro: KALMAN");
+            useKalman = true;
+        }
+        if (cmd == "use_madgwick") {
+            Serial.println("[TVC] Filtro: MADGWICK");
+            useKalman = false;
+        }
+    }
+
+    // Atualização de Ganhos PID
+    if (docIn.containsKey("Kp_X")) Kp_X = docIn["Kp_X"].as<float>();
+    if (docIn.containsKey("Ki_X")) Ki_X = docIn["Ki_X"].as<float>();
+    if (docIn.containsKey("Kd_X")) Kd_X = docIn["Kd_X"].as<float>();
+    if (docIn.containsKey("Kp_Z")) Kp_Z = docIn["Kp_Z"].as<float>();
+    if (docIn.containsKey("Ki_Z")) Ki_Z = docIn["Ki_Z"].as<float>();
+    if (docIn.containsKey("Kd_Z")) Kd_Z = docIn["Kd_Z"].as<float>();
+    if (docIn.containsKey("setpointX")) setpointX = docIn["setpointX"].as<float>();
+    if (docIn.containsKey("setpointZ")) setpointZ = docIn["setpointZ"].as<float>();
+
+    // Configurações Dinâmicas da Biblioteca Universal (TCC)
+    bool configChanged = false;
+    if (docIn.containsKey("servoX_offset")) { newAdapterConfig.servo_x_offset = docIn["servoX_offset"].as<float>(); configChanged = true; }
+    if (docIn.containsKey("servoZ_offset")) { newAdapterConfig.servo_z_offset = docIn["servoZ_offset"].as<float>(); configChanged = true; }
+    if (docIn.containsKey("MAX_ANGLE")) { newAdapterConfig.max_deflection = docIn["MAX_ANGLE"].as<float>(); configChanged = true; }
+    if (docIn.containsKey("link_ratio")) { newAdapterConfig.linkage_ratio = docIn["link_ratio"].as<float>(); configChanged = true; }
+    if (docIn.containsKey("slew_rate")) { newAdapterConfig.max_slew_rate = docIn["slew_rate"].as<float>(); configChanged = true; }
+    if (docIn.containsKey("k_xz")) { newAdapterConfig.k_cross_xz = docIn["k_xz"].as<float>(); configChanged = true; }
+    if (docIn.containsKey("k_zx")) { newAdapterConfig.k_cross_zx = docIn["k_zx"].as<float>(); configChanged = true; }
+    if (docIn.containsKey("servoX_dir")) { newAdapterConfig.servo_x_dir = docIn["servoX_dir"].as<float>(); configChanged = true; }
+    if (docIn.containsKey("servoZ_dir")) { newAdapterConfig.servo_z_dir = docIn["servoZ_dir"].as<float>(); configChanged = true; }
+
+    if (configChanged) {
+        configChangedPending = true;
+    }
+    if (docIn.containsKey("DEADZONE")) DEADZONE = docIn["DEADZONE"].as<float>();
+    if (docIn.containsKey("motor_pwr")) {
+        motor_power = constrain(docIn["motor_pwr"].as<int>(), 0, 100);
+        Serial.printf("[TVC] Motor alterado para %d%%\n", motor_power);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SERVIÇOS DE TELEMETRIA SSE E SERVIDOR WEB (EXECUTADOS NO CORE 0)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Buffer estático para serialização JSON — evita fragmentação TCP
+static char sseBuffer[512];
+
+void sendWebTelemetry() {
+    static unsigned long lastTelemetryTime = 0;
+    if (!sseClient || !sseClient.connected()) return;
+    
+    unsigned long now = millis();
+    if (now - lastTelemetryTime < 50) return; // 20 Hz (era 50Hz — reduzido para estabilidade)
+    lastTelemetryTime = now;
+    
+    // Serializa o JSON em um buffer de memória primeiro (em vez de direto no socket)
+    StaticJsonDocument<384> docOut;
+    docOut["roll"] = roll; docOut["pitch"] = pitch; docOut["yaw"] = yaw;
+    docOut["gx"] = gx; docOut["gy"] = gy; docOut["gz"] = gz;
+    docOut["ax"] = ax; docOut["ay"] = ay; docOut["az"] = az;
+    docOut["temp"] = tempC; docOut["servoX"] = actualServoX; docOut["servoZ"] = actualServoZ;
+    docOut["motor"] = motor_power; docOut["armed"] = isArmed; docOut["loopMs"] = dt * 1000.0f;
+    docOut["volt"] = 11.1f;
+    
+    // Monta a mensagem SSE completa em um único buffer contíguo
+    int offset = 0;
+    offset += snprintf(sseBuffer + offset, sizeof(sseBuffer) - offset, "data: ");
+    offset += serializeJson(docOut, sseBuffer + offset, sizeof(sseBuffer) - offset);
+    offset += snprintf(sseBuffer + offset, sizeof(sseBuffer) - offset, "\n\n");
+    
+    // Envia tudo em uma única chamada TCP — evita fragmentação de pacotes
+    size_t written = sseClient.write((const uint8_t*)sseBuffer, offset);
+    if (written == 0) {
+        // Falha na escrita — cliente provavelmente desconectou
+        Serial.println("[Web] Falha ao enviar telemetria SSE, desconectando cliente.");
+        sseClient.stop();
+    }
+}
+
+void handleWebServer() {
+    WiFiClient client = server.available();
+    if (!client) return;
+
+    // Timeout curto para leitura do request HTTP
+    client.setTimeout(300);
+    
+    // Parser HTTP simplificado e de alta performance
+    String req = client.readStringUntil('\r');
+    client.readStringUntil('\n'); // Consumir restante da primeira linha
+
+    if (req.indexOf("GET / ") != -1) {
+        // Consumir todos os headers restantes antes de responder
+        while (client.connected()) {
+            String line = client.readStringUntil('\n');
+            line.trim();
+            if (line.length() == 0) break;
+        }
+        client.println("HTTP/1.1 200 OK");
+        client.println("Content-Type: text/html; charset=utf-8");
+        client.printf("Content-Length: %d\n", sizeof(INDEX_HTML) - 1);
+        client.println("Connection: close");
+        client.println();
+        // Enviar HTML em blocos de 1024 bytes para não estourar o buffer TCP
+        const uint8_t* ptr = (const uint8_t*)INDEX_HTML;
+        size_t remaining = sizeof(INDEX_HTML) - 1;
+        while (remaining > 0) {
+            size_t chunk = remaining > 1024 ? 1024 : remaining;
+            size_t sent = client.write(ptr, chunk);
+            if (sent == 0) break; // falha de envio
+            ptr += sent;
+            remaining -= sent;
+            vTaskDelay(pdMS_TO_TICKS(1)); // permite que o TCP stack processe
+        }
+        client.stop();
+    }
+    else if (req.indexOf("GET /stream") != -1) {
+        // Consumir todos os headers restantes
+        while (client.connected()) {
+            String line = client.readStringUntil('\n');
+            line.trim();
+            if (line.length() == 0) break;
+        }
+        // Desconectar cliente SSE anterior se existir
+        if (sseClient && sseClient.connected()) {
+            sseClient.stop();
+            vTaskDelay(pdMS_TO_TICKS(10)); // aguardar cleanup do socket anterior
+        }
+        sseClient = client;
+        sseClient.setNoDelay(true); // desabilita Nagle — pacotes enviados imediatamente
+        sseClient.println("HTTP/1.1 200 OK");
+        sseClient.println("Content-Type: text/event-stream");
+        sseClient.println("Cache-Control: no-cache");
+        sseClient.println("Connection: keep-alive");
+        sseClient.println("Access-Control-Allow-Origin: *");
+        sseClient.println();
+        sseClient.flush();
+        Serial.println("[Web] Nova conexao SSE estabelecida.");
+    }
+    else if (req.indexOf("POST /command") != -1) {
+        int contentLength = 0;
+        while (client.connected()) {
+            String line = client.readStringUntil('\n');
+            line.trim();
+            if (line.length() == 0) {
+                break;
+            }
+            int colonIdx = line.indexOf(':');
+            if (colonIdx != -1) {
+                String headerName = line.substring(0, colonIdx);
+                headerName.trim();
+                if (headerName.equalsIgnoreCase("Content-Length")) {
+                    String headerVal = line.substring(colonIdx + 1);
+                    headerVal.trim();
+                    contentLength = headerVal.toInt();
+                }
+            }
+        }
+
+        String body = "";
+        if (contentLength > 0) {
+            unsigned long timeout = millis();
+            while (client.available() < contentLength && millis() - timeout < 200) {
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
+            body.reserve(contentLength);
+            for (int i = 0; i < contentLength; i++) {
+                int c = client.read();
+                if (c != -1) {
+                    body += (char)c;
+                }
+            }
+        }
+
+        StaticJsonDocument<512> docIn;
+        DeserializationError err = deserializeJson(docIn, body);
+        if (!err) {
+            handleJsonCommand(docIn);
+        } else {
+            Serial.printf("[Web] Falha ao ler JSON: %s (tamanho corpo: %d)\n", err.c_str(), body.length());
+        }
+
+        client.println("HTTP/1.1 200 OK");
+        client.println("Content-Type: application/json");
+        client.println("Access-Control-Allow-Origin: *");
+        client.println("Connection: close");
+        client.println();
+        client.println("{\"status\":\"ok\"}");
+        client.stop();
+    }
+    else if (req.indexOf("OPTIONS") != -1) {
+        // CORS preflight — responde sem processar body
+        client.println("HTTP/1.1 200 OK");
+        client.println("Access-Control-Allow-Origin: *");
+        client.println("Access-Control-Allow-Methods: GET, POST, OPTIONS");
+        client.println("Access-Control-Allow-Headers: Content-Type");
+        client.println("Connection: close");
+        client.println();
+        client.stop();
+    }
+    else {
+        client.println("HTTP/1.1 404 Not Found");
+        client.println("Content-Length: 0");
+        client.println("Connection: close");
+        client.println();
+        client.stop();
+    }
+}
+
+void webServerTask(void *pvParameters) {
+    server.begin();
+    Serial.println("[Web] Servidor HTTP iniciado na porta 80.");
+    while (true) {
+        handleWebServer();
+        sendWebTelemetry();
+        vTaskDelay(pdMS_TO_TICKS(2)); // Polling a cada 2ms
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SETUP E INICIALIZAÇÃO DO HARDWARE
+// ─────────────────────────────────────────────────────────────────────────────
+void setup() {
+    Serial.begin(115200); // Velocidade padrão para depuração USB serial
+    delay(2000);
+    Wire.begin(SDA_PIN, SCL_PIN); Wire.setClock(400000); Wire.setTimeOut(50);
+
+    ESP32PWM::allocateTimer(0);
+    ESP32PWM::allocateTimer(1);
+    ESP32PWM::allocateTimer(2);
+    ESP32PWM::allocateTimer(3);
+    servoX.setPeriodHertz(50); servoZ.setPeriodHertz(50); escMotor.setPeriodHertz(50);
+    servoX.attach(SERVO_X_PIN); servoZ.attach(SERVO_Z_PIN); escMotor.attach(ESC_PIN, 1000, 2000);
+    
+    servoX.write(90); servoZ.write(90); escMotor.writeMicroseconds(1000);
+
+    // Inicialização Paramétrica da Biblioteca Universal
+    adapterConfig.linkage_ratio = 1.0f;
+    adapterConfig.max_deflection = 15.0f;
+    adapterConfig.max_slew_rate = 500.0f;
+    adapterConfig.k_cross_xz = 0.0f;
+    adapterConfig.k_cross_zx = 0.0f;
+    adapterConfig.servo_x_dir = 1.0f;
+    adapterConfig.servo_x_center = 90.0f;
+    adapterConfig.servo_x_offset = 0.0f;
+    adapterConfig.servo_z_dir = 1.0f;
+    adapterConfig.servo_z_center = 90.0f;
+    adapterConfig.servo_z_offset = 0.0f;
+    adapter.begin(adapterConfig);
+
+    // Inicia o Access Point de forma robusta
+    WiFi.mode(WIFI_OFF);
+    delay(100);
+    WiFi.mode(WIFI_AP);
+    
+    // Configura IP estático para o AP (garante o IP 192.168.4.1)
+    IPAddress local_ip(192, 168, 4, 1);
+    IPAddress gateway(192, 168, 4, 1);
+    IPAddress subnet(255, 255, 255, 0);
+    WiFi.softAPConfig(local_ip, gateway, subnet);
+    
+    // Limita a potência de transmissão para evitar quedas por pico de corrente (Brownout)
+    // Isso é crucial se a placa estiver conectada a portas USB comuns de computadores.
+    WiFi.setTxPower(WIFI_POWER_15dBm); 
+    
+    bool ap_started = WiFi.softAP(ap_ssid, ap_password);
+    delay(500); // Aguarda estabilização do hardware
+    
+    if (ap_started) {
+        Serial.printf("\n[TVC] Access Point '%s' iniciado com SUCESSO!\n", ap_ssid);
+        Serial.printf("[TVC] Senha: %s | Canal: 1\n", ap_password);
+        Serial.printf("[TVC] IP do AP: %s\n", WiFi.softAPIP().toString().c_str());
+    } else {
+        Serial.println("\n[TVC] ERRO ao iniciar o Access Point com senha! Tentando sem senha...");
+        WiFi.softAP(ap_ssid);
+        delay(500);
+        Serial.printf("[TVC] Access Point aberto '%s' (Sem senha) | IP: %s\n", ap_ssid, WiFi.softAPIP().toString().c_str());
+    }
+    
+    // CRÍTICO: Desabilitar WiFi Power Save — impede que o rádio durma entre pacotes
+    WiFi.setSleep(false);
+
+    // Sincronizar configurações locais para a estrutura cross-core
+    newAdapterConfig = adapterConfig;
+
+    // Criar Task do Servidor Web no Core 0
+    xTaskCreatePinnedToCore(
+        webServerTask,
+        "WebServerTask",
+        8192,
+        NULL,
+        1,
+        &WebServerTaskHandle,
+        0
+    );              
+
+    if (setupLSM6DS3()) { calibrateLSM6DS3(); }
+    madgwickFilter.begin(500); previousTime = micros();
+}
+
+void loop() {
+    if (calibrateRequested) {
+        calibrateLSM6DS3();
+        calibrateRequested = false;
+        previousTime = micros(); // previne salto de tempo gigante
+        return;
+    }
+
+    unsigned long now = micros();
+    unsigned long delta = now - previousTime;
+    
+    // Execução Determinística Rígida da Malha Fechada a 500 Hz (Cada 2ms)
+    if (delta >= 2000) {
+        dt = delta / 1000000.0f; previousTime = now;
+
+        // Sincronização segura das configurações do TCC alteradas na interface Web
+        if (configChangedPending) {
+            adapter.updateConfig(newAdapterConfig);
+            configChangedPending = false;
+        }
+
+        readLSM6DS3(); computeAttitude(); computePID(); actuateServos(); controlMotor();
+    }
+}
